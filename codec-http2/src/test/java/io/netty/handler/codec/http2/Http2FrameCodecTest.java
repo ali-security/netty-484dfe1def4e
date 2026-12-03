@@ -391,6 +391,78 @@ public class Http2FrameCodecTest {
     }
 
     @Test
+    public void smallContinuationFramesFloodShouldCloseConnection() throws Exception {
+        // HEADERS without END_HEADERS followed by a flood of zero-length CONTINUATION frames.
+        channel.writeInbound(smallContinuationFrames(true, 1000));
+
+        assertSmallContinuationFramesFloodClosedConnection();
+    }
+
+    @Test
+    public void smallContinuationFramesFloodShouldRespectConfiguredLimit() throws Exception {
+        setUp(Http2FrameCodecBuilder.forServer().decoderEnforceMaxSmallContinuationFrames(2), new Http2Settings());
+
+        channel.writeInbound(smallContinuationFrames(true, 1));
+        assertTrue(channel.isActive());
+        inboundHandler.checkException();
+
+        channel.writeInbound(smallContinuationFrames(false, 1));
+
+        assertSmallContinuationFramesFloodClosedConnection();
+    }
+
+    private static ByteBuf smallContinuationFrames(boolean headers, int numContinuationFrames) {
+        ByteBuf frames = Unpooled.buffer();
+        if (headers) {
+            Http2CodecUtil.writeFrameHeader(frames, 0, Http2FrameTypes.HEADERS, new Http2Flags(), 3);
+        }
+        for (int i = 0; i < numContinuationFrames; i++) {
+            Http2CodecUtil.writeFrameHeader(frames, 0, Http2FrameTypes.CONTINUATION, new Http2Flags(), 3);
+        }
+        return frames;
+    }
+
+    private void assertSmallContinuationFramesFloodClosedConnection() {
+        Http2Exception e = assertThrows(Http2Exception.class, new Executable() {
+            @Override
+            public void execute() throws Throwable {
+                inboundHandler.checkException();
+            }
+        });
+        assertEquals(Http2Error.ENHANCE_YOUR_CALM, e.error());
+        verify(frameWriter).writeGoAway(eqFrameCodecCtx(), anyInt(), eq(Http2Error.ENHANCE_YOUR_CALM.code()),
+                any(ByteBuf.class), anyChannelPromise());
+        assertFalse(channel.isActive());
+    }
+
+    @Test
+    public void smallContinuationFramesFloodShouldCloseConnectionWithDefaultFrameReader() throws Exception {
+        final LastInboundHandler handler = new LastInboundHandler();
+        EmbeddedChannel ch = new EmbeddedChannel(Http2FrameCodecBuilder.forServer().build(), handler);
+        try {
+            ch.writeInbound(Http2CodecUtil.connectionPrefaceBuf());
+
+            ByteBuf settings = Unpooled.buffer();
+            Http2CodecUtil.writeFrameHeader(settings, 0, Http2FrameTypes.SETTINGS, new Http2Flags(), 0);
+            ch.writeInbound(settings);
+            // HEADERS without END_HEADERS followed by a flood of zero-length CONTINUATION frames.
+            ch.writeInbound(smallContinuationFrames(true, 1000));
+
+            Http2Exception e = assertThrows(Http2Exception.class, new Executable() {
+                @Override
+                public void execute() throws Throwable {
+                    handler.checkException();
+                }
+            });
+            assertEquals(Http2Error.ENHANCE_YOUR_CALM, e.error());
+            assertFalse(ch.isActive());
+        } finally {
+            handler.finishAndReleaseAll();
+            ch.finishAndReleaseAll();
+        }
+    }
+
+    @Test
     public void goAwayLastStreamIdOverflowed() throws Exception {
         frameInboundWriter.writeInboundHeaders(5, request, 31, false);
 
